@@ -1,0 +1,57 @@
+version: "3"
+
+tasks:
+  # Development commands
+  dev-up:
+    desc: Start development environment
+    cmds:
+      - docker-compose up -d
+
+  dev-down:
+    desc: Stop development environment
+    cmds:
+      - docker-compose down
+
+  dev-logs:
+    desc: View logs from all services
+    cmds:
+      - docker-compose logs -f
+
+  dev-logs-manager:
+    desc: View logs from manager service only
+    cmds:
+      - docker-compose logs -f manager
+
+  # Proto setup and generation
+  proto-install:
+    desc: Install protoc and Go plugins
+    cmds:
+      - go install google.golang.org/protobuf/cmd/protoc-gen-go@latest
+      - go install google.golang.org/grpc/cmd/protoc-gen-go-grpc@latest
+
+  proto-gen:
+    desc: Generate Go files from proto definitions
+    deps: [proto-install]
+    cmds:
+      - mkdir -p shared/proto/notification
+      - protoc --go_out=. --go-grpc_out=. proto/notification.proto
+
+  # Build commands
+  build:
+    desc: Build all services
+    deps: [proto-gen]
+    cmds:
+      - docker-compose build
+
+  build-manager:
+    desc: Build manager service only
+    deps: [proto-gen]
+    cmds:
+      - docker-compose build manager
+
+  # Clean commands
+  clean:
+    desc: Clean up containers and volumes
+    cmds:
+      - docker-compose down -v
+      - docker system prune -f
