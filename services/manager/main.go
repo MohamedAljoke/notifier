@@ -6,10 +6,11 @@ import (
 	"net"
 	"os"
 
-	"manager/internal/queue"
 	"manager/internal/quota"
 	"manager/usecases"
+	"shared/cache"
 	pb "shared/proto/notification"
+	"shared/queue"
 
 	"github.com/redis/go-redis/v9"
 	grpc "google.golang.org/grpc"
@@ -96,10 +97,16 @@ func (app *App) setupRedis() *redis.Client {
 	return client
 }
 
-// setupQuotaManager creates quota manager with plan provider
+// setupQuotaManager creates quota manager with storage and plan provider
 func (app *App) setupQuotaManager(redisClient *redis.Client) quota.QuotaManager {
+	// Create storage layer (Redis implementation)
+	storage := cache.NewRedisClient(redisClient)
+
+	// Create plan provider
 	planProvider := quota.NewStaticPlanProvider()
-	quotaManager := quota.NewRedisQuotaManager(redisClient, planProvider)
+
+	// Inject dependencies into quota manager
+	quotaManager := quota.NewQuotaManager(storage, planProvider)
 
 	log.Println("✅ Quota manager initialized")
 	return quotaManager

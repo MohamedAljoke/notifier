@@ -1,41 +1,235 @@
 # System Improvements Tracker
 
 **Generated**: 2025-10-01
+**Last Updated**: 2025-10-01
 **Status**: Active Development
+
+---
+
+## ✅ Completed Improvements
+
+### 1. ~~RabbitMQ Integration~~ (DONE)
+**Completed**: RabbitMQ fully integrated with proper architecture
+- ✅ Created `QueueManager` interface with `Publish()` method
+- ✅ Implemented `RabbitMQManager` with reusable design
+- ✅ Added queue naming convention: `notifications.dispatch.queue`
+- ✅ Injected queue manager into `NotificationService`
+- ✅ Publish to RabbitMQ after quota reservation
+- ✅ Quota refund on publish failure (usecases/sendNotification.go:51)
+- ✅ Proper error wrapping with `%w`
+- ✅ JSON serialization for messages
+- ✅ Persistent message delivery mode
+
+**Remaining Queue Improvements** (see P0 section below):
+- Channel is not thread-safe (single channel shared)
+- No connection recovery on failure
+- No publisher confirms (at-least-once delivery not guaranteed)
 
 ---
 
 ## Critical Issues (P0 - Must Fix)
 
-### 1. RabbitMQ Not Integrated
-**Location**: `services/manager/usecases/sendNotification.go:32`
-**Problem**: Quota validation works, but messages aren't published to RabbitMQ
-**Impact**: Notifications never leave the manager service
-
-**Solution**:
+### 1. RabbitMQ Channel Thread-Safety Issue
+**Location**: `services/manager/internal/queue/rabbitmq.go:14`
+**Problem**: Single `amqp.Channel` shared across concurrent requests
 ```go
-// Add RabbitMQ publisher interface
-type MessagePublisher interface {
-    Publish(ctx context.Context, msg *NotificationMessage) error
+type RabbitMQManager struct {
+    conn *amqp.Connection  // Thread-safe
+    ch   *amqp.Channel     // NOT thread-safe ⚠️
+}
+```
+
+**Impact**:
+- Race conditions on concurrent publishes
+- Channel errors can break all requests
+- Potential panics under load
+
+**Solution**: Implement channel pool
+```go
+type RabbitMQManager struct {
+    conn     *amqp.Connection
+    chPool   chan *amqp.Channel  // Pool of channels
+    poolSize int
 }
 
-// Inject into NotificationService
-type NotificationService struct {
-    quotaManager quota.QuotaManager
-    publisher    MessagePublisher  // Add this
+func NewRabbitMQManager(conn *amqp.Connection, poolSize int) (*RabbitMQManager, error) {
+    chPool := make(chan *amqp.Channel, poolSize)
+
+    // Pre-create channels
+    for i := 0; i < poolSize; i++ {
+        ch, err := conn.Channel()
+        if err != nil {
+            return nil, err
+        }
+        chPool <- ch
+    }
+
+    return &RabbitMQManager{conn: conn, chPool: chPool, poolSize: poolSize}, nil
+}
+
+func (rm *RabbitMQManager) Publish(ctx context.Context, queueName string, msg *Message) error {
+    // Get channel from pool
+    ch := <-rm.chPool
+    defer func() { rm.chPool <- ch }()  // Return to pool
+
+    // Use channel...
 }
 ```
 
 **Tasks**:
-- [ ] Create `internal/rabbitmq/publisher.go`
-- [ ] Implement connection pooling with `streadway/amqp`
-- [ ] Add publish confirmation mode for reliability
-- [ ] Update `usecases/sendNotification.go` to publish after quota reservation
-- [ ] Add publish failure handling (refund quota on failure)
+- [ ] Add channel pool with configurable size (default: 10)
+- [ ] Update `NewRabbitMQManager` to accept pool size
+- [ ] Update `Publish` to acquire/release channels
+- [ ] Add pool metrics (available/in-use channels)
+- [ ] Test under concurrent load (100+ goroutines)
 
 ---
 
-### 2. Reservation Memory Leak
+### 2. No Connection Recovery
+**Location**: `services/manager/internal/queue/rabbitmq.go:81`
+**Problem**: Connection drops are fatal, no reconnection logic
+
+**Impact**:
+- Service crashes on RabbitMQ restart
+- Network hiccups cause permanent failure
+- Manual restart required
+
+**Solution**: Add connection wrapper with auto-reconnect
+```go
+type ResilientConnection struct {
+    url      string
+    conn     *amqp.Connection
+    mu       sync.RWMutex
+    notifyClose chan *amqp.Error
+}
+
+func (rc *ResilientConnection) ensureConnection() error {
+    rc.mu.Lock()
+    defer rc.mu.Unlock()
+
+    if rc.conn != nil && !rc.conn.IsClosed() {
+        return nil
+    }
+
+    // Reconnect with exponential backoff
+    conn, err := amqp.DialConfig(rc.url, amqp.Config{
+        Heartbeat: 10 * time.Second,
+        Locale:    "en_US",
+    })
+    if err != nil {
+        return err
+    }
+
+    rc.conn = conn
+    rc.notifyClose = conn.NotifyClose(make(chan *amqp.Error))
+
+    // Watch for disconnections
+    go rc.watchConnection()
+
+    return nil
+}
+```
+
+**Tasks**:
+- [ ] Implement connection wrapper with auto-reconnect
+- [ ] Add exponential backoff (1s → 2s → 4s → max 30s)
+- [ ] Add connection health checks (heartbeat)
+- [ ] Handle channel recreation after reconnect
+- [ ] Log reconnection attempts
+
+---
+
+### 3. No Publisher Confirms
+**Location**: `services/manager/internal/queue/rabbitmq.go:55`
+**Problem**: Fire-and-forget publish, no delivery guarantee
+```go
+err = rm.ch.Publish(...)  // Returns immediately, might fail silently
+```
+
+**Impact**:
+- Messages can be lost without notification
+- No confirmation from RabbitMQ broker
+- Can't guarantee at-least-once delivery
+
+**Solution**: Enable publisher confirms
+```go
+func NewRabbitMQManager(conn *amqp.Connection) (*RabbitMQManager, error) {
+    ch, err := conn.Channel()
+    if err != nil {
+        return nil, err
+    }
+
+    // Enable publisher confirms
+    if err := ch.Confirm(false); err != nil {
+        return nil, fmt.Errorf("failed to enable confirms: %w", err)
+    }
+
+    return &RabbitMQManager{conn: conn, ch: ch}, nil
+}
+
+func (rm *RabbitMQManager) Publish(ctx context.Context, queueName string, msg *Message) error {
+    // ... marshal and publish ...
+
+    // Wait for confirmation
+    select {
+    case confirm := <-rm.ch.NotifyPublish(make(chan amqp.Confirmation, 1)):
+        if !confirm.Ack {
+            return fmt.Errorf("publish not confirmed by broker")
+        }
+    case <-ctx.Done():
+        return ctx.Err()
+    case <-time.After(5 * time.Second):
+        return fmt.Errorf("publish confirmation timeout")
+    }
+
+    return nil
+}
+```
+
+**Tasks**:
+- [ ] Enable `ch.Confirm(false)` on channel creation
+- [ ] Wait for publish confirmation before returning
+- [ ] Add timeout for confirmation wait (5s default)
+- [ ] Handle NACK from broker (retry or error)
+- [ ] Add metrics for confirm success/failure
+
+---
+
+### 4. Hardcoded RabbitMQ Credentials
+**Location**: `services/manager/main.go:30`
+**Problem**: Credentials hardcoded in code
+```go
+queueConn, err := queue.ConnectRabbitMQ("guest", "guest", "rabbitmq:5672", "")
+```
+
+**Impact**:
+- Security risk (credentials in code)
+- Can't change per environment
+- Can't use secrets management
+
+**Solution**: Use environment variables
+```go
+// main.go
+rabbitMQConfig := queue.RabbitMQConfig{
+    Username: os.Getenv("RABBITMQ_USER"),
+    Password: os.Getenv("RABBITMQ_PASS"),
+    Host:     os.Getenv("RABBITMQ_HOST"),
+    VHost:    os.Getenv("RABBITMQ_VHOST"),
+}
+
+queueConn, err := queue.ConnectRabbitMQ(rabbitMQConfig)
+```
+
+**Tasks**:
+- [ ] Create `RabbitMQConfig` struct
+- [ ] Read from environment variables
+- [ ] Add defaults (localhost for dev)
+- [ ] Document in README
+- [ ] Add to `.env.example`
+
+---
+
+### 5. Reservation Memory Leak
 **Location**: `services/manager/internal/quota/redis.go:79`
 **Problem**: In-memory `reservations` map grows unbounded
 ```go
@@ -84,7 +278,7 @@ func (r *RedisQuotaManager) startCleanup() {
 
 ---
 
-### 3. No Graceful Shutdown
+### 6. No Graceful Shutdown
 **Location**: `services/manager/main.go:54`
 **Problem**: `s.Serve(lis)` blocks forever, no signal handling
 
@@ -124,7 +318,7 @@ func (app *App) startGRPCServer(quotaManager quota.QuotaManager) {
 
 ---
 
-### 4. Missing Input Validation
+### 7. Missing Input Validation
 **Location**: `services/manager/usecases/sendNotification.go:22`
 **Problem**: No validation on request fields
 
@@ -163,7 +357,7 @@ func (n *NotificationService) SendNotification(ctx context.Context, req *pb.Send
 
 ---
 
-### 5. No Structured Logging
+### 8. No Structured Logging
 **Location**: Throughout codebase
 **Problem**: Using `log.Printf` instead of `log/slog`
 
@@ -203,7 +397,7 @@ func (n *NotificationService) SendNotification(ctx context.Context, req *pb.Send
 
 ---
 
-### 6. Custom Error Types Missing
+### 9. Custom Error Types Missing
 **Location**: `services/manager/internal/quota/redis.go` (multiple locations)
 **Problem**: Using `fmt.Errorf` everywhere
 
@@ -246,7 +440,7 @@ if errors.Is(err, ErrQuotaExceeded) {
 
 ## High Priority (P1 - Should Have)
 
-### 7. No Observability (Metrics/Tracing)
+### 10. No Observability (Metrics/Tracing)
 **Problem**: No visibility into system behavior
 
 **Missing Metrics**:
@@ -290,7 +484,7 @@ notificationCounter.WithLabelValues(req.TenantId, req.Type.String(), "success").
 
 ---
 
-### 8. Circuit Breaker Missing
+### 11. Circuit Breaker Missing
 **Problem**: No fault isolation for Redis/RabbitMQ failures
 
 **Impact**: Cascading failures when dependencies down
@@ -325,7 +519,7 @@ func (r *ResilientRedisClient) Get(ctx context.Context, key string) (string, err
 
 ---
 
-### 9. Idempotency Missing
+### 12. Idempotency Missing
 **Problem**: Duplicate sends on client retry
 
 **Solution**:
@@ -359,7 +553,7 @@ r.client.Set(ctx, key+"response", marshal(response), 24*time.Hour)
 
 ---
 
-### 10. Rate Limiting Missing
+### 13. Rate Limiting Missing
 **Problem**: Only monthly quota, no per-second rate limiting
 
 **Risk**: Burst of 10K requests in 1 second exhausts quota
@@ -391,7 +585,7 @@ func (r *RedisQuotaManager) checkRateLimit(ctx context.Context, tenantID string)
 
 ## Medium Priority (P2 - Nice to Have)
 
-### 11. Database Layer Missing
+### 14. Database Layer Missing
 **Problem**: Using static plan provider, no persistence
 
 **Tasks**:
@@ -403,7 +597,7 @@ func (r *RedisQuotaManager) checkRateLimit(ctx context.Context, tenantID string)
 
 ---
 
-### 12. Health Check Endpoint
+### 15. Health Check Endpoint
 **Problem**: No `/health` for Kubernetes liveness/readiness
 
 **Solution**:
@@ -433,7 +627,7 @@ func (app *App) startHealthServer() {
 
 ---
 
-### 13. Request Timeout Handling
+### 16. Request Timeout Handling
 **Problem**: No context timeout enforcement
 
 **Solution**:
@@ -453,7 +647,7 @@ func (n *NotificationService) SendNotification(ctx context.Context, req *pb.Send
 
 ---
 
-### 14. Configuration Management
+### 17. Configuration Management
 **Problem**: Hardcoded values (ports, timeouts, limits)
 
 **Solution**:
@@ -479,7 +673,7 @@ type Config struct {
 
 ## Portfolio Enhancements
 
-### 15. Architecture Decision Records (ADRs)
+### 18. Architecture Decision Records (ADRs)
 **Location**: `__docs__/architecture/ADRs/`
 
 **Tasks**:
@@ -491,7 +685,7 @@ type Config struct {
 
 ---
 
-### 16. Benchmarks & Performance Tests
+### 19. Benchmarks & Performance Tests
 **Location**: `services/manager/internal/quota/`
 
 ```go
@@ -517,7 +711,7 @@ func BenchmarkQuotaReservation(b *testing.B) {
 
 ---
 
-### 17. Testing Coverage
+### 20. Testing Coverage
 **Current**: No tests
 **Target**: 80%+ coverage
 
@@ -532,19 +726,19 @@ func BenchmarkQuotaReservation(b *testing.B) {
 
 ## Future Features
 
-### 18. Notification Templates
+### 21. Notification Templates
 - [ ] HTML/text email templates
 - [ ] Variable substitution (`{{user.name}}`)
 - [ ] Template versioning
 - [ ] A/B testing support
 
-### 19. Webhook Callbacks
+### 22. Webhook Callbacks
 - [ ] Add `callback_url` to proto
 - [ ] POST delivery status to webhook
 - [ ] Retry with exponential backoff
 - [ ] HMAC signature verification
 
-### 20. Multi-Region Support
+### 23. Multi-Region Support
 - [ ] Region-aware routing
 - [ ] Cross-region replication
 - [ ] Latency-based load balancing
@@ -559,9 +753,19 @@ func BenchmarkQuotaReservation(b *testing.B) {
 - **P2**: Quality-of-life improvements
 
 **Estimated Effort**:
-- P0 fixes: ~2 weeks
-- P1 features: ~2 weeks
-- P2 features: ~1 week
+- P0 fixes: ~3 weeks (9 critical items)
+- P1 features: ~2 weeks (4 items)
+- P2 features: ~1 week (3 items)
 - Portfolio enhancements: Ongoing
 
-**Next Sprint Focus**: P0 items (RabbitMQ integration, memory leak, graceful shutdown)
+**Completed This Sprint**:
+- ✅ RabbitMQ integration (interface, implementation, injection)
+- ✅ Queue naming convention (`notifications.dispatch.queue`)
+- ✅ Quota refund on publish failure
+- ✅ Persistent message delivery
+
+**Next Sprint Focus**:
+1. **P0**: Channel pooling for thread-safety (critical for production load)
+2. **P0**: Publisher confirms for delivery guarantees
+3. **P0**: Connection recovery (resilience)
+4. **P0**: Move RabbitMQ credentials to environment variables

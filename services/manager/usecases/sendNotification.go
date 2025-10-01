@@ -5,9 +5,9 @@ import (
 	"fmt"
 	"strings"
 
-	"manager/internal/queue"
 	"manager/internal/quota"
 	pb "shared/proto/notification"
+	"shared/queue"
 )
 
 type NotificationService struct {
