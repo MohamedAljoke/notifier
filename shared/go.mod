@@ -1,4 +1,4 @@
-module notifier/shared
+module shared
 
 go 1.25.0
 
@@ -8,5 +8,5 @@ require (
 	golang.org/x/net v0.24.0
 	golang.org/x/sys v0.17.0
 	golang.org/x/text v0.14.0
-	google.golang.org/genproto v0.0.0-20240603172909-7c8b6c3c1a7e
+	google.golang.org/genproto/googleapis/rpc v0.0.0-20250922171735-9219d122eba9
 )

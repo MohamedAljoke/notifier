@@ -1,13 +1,18 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net"
+	"os"
 
+	"manager/internal/quota"
 	"manager/usecases"
-	pb "notifier/shared/proto/notification"
+	pb "shared/proto/notification"
 
+	"github.com/redis/go-redis/v9"
 	grpc "google.golang.org/grpc"
+	"google.golang.org/grpc/reflection"
 )
 
 const GrpcAddr = "8082"
@@ -21,23 +26,63 @@ func main() {
 		Config: LoadConfig(),
 	}
 
-	app.startGRPCServer()
+	// Setup dependencies
+	redisClient := app.setupRedis()
+	quotaManager := app.setupQuotaManager(redisClient)
+
+	// Start server with dependencies
+	app.startGRPCServer(quotaManager)
 }
 
-func (app *App) startGRPCServer() {
+func (app *App) startGRPCServer(quotaManager quota.QuotaManager) {
+	// Create notification service
+	notificationSVC := usecases.NewNotificationSVC(quotaManager)
+
+	// Create and start gRPC server
 	lis, err := net.Listen("tcp", ":"+GrpcAddr)
 	if err != nil {
 		log.Fatalf("Failed to listen: %v", err)
 	}
 
-	// Create gRPC server
 	s := grpc.NewServer()
-	notificationSVC := usecases.NewNotificationSVC()
-	// Register notification service
 	pb.RegisterNotificationServiceServer(s, notificationSVC)
+
+	// Enable gRPC reflection for grpcurl/testing
+	reflection.Register(s)
 
 	log.Printf("gRPC server listening on port %s", GrpcAddr)
 	if err := s.Serve(lis); err != nil {
 		log.Fatalf("Failed to serve: %v", err)
 	}
+}
+
+// setupRedis creates and tests Redis connection
+func (app *App) setupRedis() *redis.Client {
+	redisURL := os.Getenv("REDIS_URL")
+	if redisURL == "" {
+		redisURL = "localhost:6379"
+	}
+
+	client := redis.NewClient(&redis.Options{
+		Addr: redisURL,
+		DB:   0,
+	})
+
+	// Test connection
+	ctx := context.Background()
+	if err := client.Ping(ctx).Err(); err != nil {
+		log.Fatalf("Failed to connect to Redis: %v", err)
+	}
+
+	log.Println("✅ Connected to Redis")
+	return client
+}
+
+// setupQuotaManager creates quota manager with plan provider
+func (app *App) setupQuotaManager(redisClient *redis.Client) quota.QuotaManager {
+	planProvider := quota.NewStaticPlanProvider()
+	quotaManager := quota.NewRedisQuotaManager(redisClient, planProvider)
+
+	log.Println("✅ Quota manager initialized")
+	return quotaManager
 }

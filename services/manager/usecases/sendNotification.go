@@ -2,26 +2,37 @@ package usecases
 
 import (
 	"context"
-	"log"
-	pb "notifier/shared/proto/notification"
+	"strings"
+
+	"manager/internal/quota"
+	pb "shared/proto/notification"
 )
 
 type NotificationService struct {
 	pb.UnimplementedNotificationServiceServer
+	quotaManager quota.QuotaManager
 }
 
-func NewNotificationSVC() *NotificationService {
-	return &NotificationService{}
+func NewNotificationSVC(quotaManager quota.QuotaManager) *NotificationService {
+	return &NotificationService{
+		quotaManager: quotaManager,
+	}
 }
 
 func (n *NotificationService) SendNotification(ctx context.Context, req *pb.SendNotificationRequest) (*pb.SendNotificationResponse, error) {
-	log.Printf("Received notification request: Type=%s, Recipient=%s", req.Type, req.Recipient)
 
-	// TODO: Add quota validation
+	reservation, err := n.quotaManager.Reserve(ctx, &quota.QuotaReserveRequest{
+		TenantID:         req.TenantId,
+		NotificationType: strings.ToLower(req.Type.String()), // Convert EMAIL -> email
+		Count:            1,
+	})
+	if err != nil {
+		return nil, err
+	}
 	// TODO: Send to RabbitMQ
 
 	return &pb.SendNotificationResponse{
-		NotificationId: "test-123",
+		NotificationId: reservation.ID,
 		Status:         "queued",
 		Message:        "Notification queued successfully",
 	}, nil

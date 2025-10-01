@@ -3,6 +3,9 @@
 # Apply Docker Compose configuration
 docker_compose('./docker-compose.yml')
 
-# Tag services with labels
+# Tag infrastructure services
+dc_resource('redis', labels=['infra'])
 dc_resource('rabbitmq', labels=['infra'])
+
+# Tag application services
 dc_resource('manager', labels=['service'])

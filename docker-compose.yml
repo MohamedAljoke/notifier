@@ -1,19 +1,30 @@
-version: '3.8'
-
 services:
   # Manager service
   manager:
     build:
-      context: ./manager
-      dockerfile: Dockerfile
+      context: .
+      dockerfile: ./services/manager/Dockerfile
     ports:
       - "8082:8082"
     environment:
       - PORT=8082
       - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+      - REDIS_URL=redis:6379
     depends_on:
       - rabbitmq
+      - redis
     restart: unless-stopped
+
+  # Redis cache and quota storage
+  redis:
+    image: redis:7-alpine
+    container_name: notifier-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    command: redis-server --appendonly yes
 
   # RabbitMQ message broker
   rabbitmq:
@@ -30,4 +41,5 @@ services:
     restart: unless-stopped
 
 volumes:
+  redis_data:
   rabbitmq_data:
