@@ -4,6 +4,7 @@ go 1.25.0
 
 require (
 	github.com/redis/go-redis/v9 v9.14.0
+	github.com/streadway/amqp v1.1.0
 	google.golang.org/grpc v1.75.1
 	shared v0.0.0
 )

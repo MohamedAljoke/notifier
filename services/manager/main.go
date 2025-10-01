@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 
+	"manager/internal/queue"
 	"manager/internal/quota"
 	"manager/usecases"
 	pb "shared/proto/notification"
@@ -26,17 +27,34 @@ func main() {
 		Config: LoadConfig(),
 	}
 
+	queueConn, err := queue.ConnectRabbitMQ("guest", "guest", "rabbitmq:5672", "")
+	if err != nil {
+		log.Fatalf("Failed to connect to RabbitMQ: %v", err)
+	}
+	defer queueConn.Close()
+
+	queueManager, err := queue.NewRabbitMQManager(queueConn)
+	if err != nil {
+		log.Fatalf("Failed to create RabbitMQ manager: %v", err)
+	}
+	defer queueManager.Close()
+
+	// Declare the notifications dispatch queue
+	if err := queueManager.DeclareQueue(queue.NotificationsDispatchQueue); err != nil {
+		log.Fatalf("Failed to declare queue: %v", err)
+	}
+
 	// Setup dependencies
 	redisClient := app.setupRedis()
 	quotaManager := app.setupQuotaManager(redisClient)
 
 	// Start server with dependencies
-	app.startGRPCServer(quotaManager)
+	app.startGRPCServer(quotaManager, queueManager)
 }
 
-func (app *App) startGRPCServer(quotaManager quota.QuotaManager) {
+func (app *App) startGRPCServer(quotaManager quota.QuotaManager, queueManager queue.QueueManager) {
 	// Create notification service
-	notificationSVC := usecases.NewNotificationSVC(quotaManager)
+	notificationSVC := usecases.NewNotificationSVC(quotaManager, queueManager)
 
 	// Create and start gRPC server
 	lis, err := net.Listen("tcp", ":"+GrpcAddr)
