@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"log"
 
-	"github.com/streadway/amqp"
+	amqp "github.com/rabbitmq/amqp091-go"
 )
 
 type RabbitMQManager struct {
@@ -66,6 +66,49 @@ func (rm *RabbitMQManager) Publish(ctx context.Context, queueName string, msg *M
 
 	if err != nil {
 		return fmt.Errorf("failed to publish message: %w", err)
+	}
+
+	return nil
+}
+
+func (rm *RabbitMQManager) Consume(queueName string, handler MessageHandler) error {
+	// Start consuming messages from the queue
+	msgs, err := rm.ch.Consume(
+		queueName, // queue
+		"",        // consumer tag (auto-generated)
+		false,     // auto-ack (manual acknowledgment for reliability)
+		false,     // exclusive
+		false,     // no-local
+		false,     // no-wait
+		nil,       // args
+	)
+	if err != nil {
+		return fmt.Errorf("failed to register consumer: %w", err)
+	}
+
+	log.Printf("✅ Consumer started for queue: %s", queueName)
+
+	// Process messages in a blocking loop
+	for delivery := range msgs {
+		// Deserialize message from JSON
+		var msg Message
+		if err := json.Unmarshal(delivery.Body, &msg); err != nil {
+			log.Printf("❌ Failed to unmarshal message: %v", err)
+			delivery.Nack(false, false) // Reject and don't requeue
+			continue
+		}
+
+		// Process message with handler
+		if err := handler(&msg); err != nil {
+			log.Printf("❌ Handler failed for message %s: %v", msg.NotificationID, err)
+			delivery.Nack(false, true) // Reject and requeue for retry
+			continue
+		}
+
+		// Acknowledge successful processing
+		if err := delivery.Ack(false); err != nil {
+			log.Printf("⚠️ Failed to acknowledge message: %v", err)
+		}
 	}
 
 	return nil

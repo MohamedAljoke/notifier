@@ -13,6 +13,19 @@ services:
     depends_on:
       - rabbitmq
       - redis
+      - jaeger
+    restart: unless-stopped
+
+  # Dispatcher service
+  dispatcher:
+    build:
+      context: .
+      dockerfile: ./services/dispatcher/Dockerfile
+    environment:
+      - RABBITMQ_URL=amqp://guest:guest@rabbitmq:5672/
+    depends_on:
+      - rabbitmq
+      - jaeger
     restart: unless-stopped
 
   # Redis cache and quota storage
@@ -38,6 +51,18 @@ services:
       RABBITMQ_DEFAULT_PASS: guest
     volumes:
       - rabbitmq_data:/var/lib/rabbitmq
+    restart: unless-stopped
+
+  # Jaeger distributed tracing
+  jaeger:
+    image: jaegertracing/all-in-one:1.52
+    container_name: notifier-jaeger
+    ports:
+      - "16686:16686"     # UI
+      - "4317:4317"       # OTLP gRPC (for our services)
+    environment:
+      - COLLECTOR_OTLP_ENABLED=true
+      - LOG_LEVEL=info
     restart: unless-stopped
 
 volumes:

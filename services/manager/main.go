@@ -11,6 +11,7 @@ import (
 	"shared/cache"
 	pb "shared/proto/notification"
 	"shared/queue"
+	"shared/tracing"
 
 	"github.com/redis/go-redis/v9"
 	grpc "google.golang.org/grpc"
@@ -27,6 +28,23 @@ func main() {
 	app := App{
 		Config: LoadConfig(),
 	}
+
+	// Initialize tracing
+	ctx := context.Background()
+	shutdown, err := tracing.InitTracer(tracing.Config{
+		ServiceName:    "notifier-manager",
+		ServiceVersion: "1.0.0",
+		JaegerEndpoint: "jaeger:4317",
+		Enabled:        true,
+	})
+	if err != nil {
+		log.Fatalf("Failed to initialize tracing: %v", err)
+	}
+	defer func() {
+		if err := shutdown(ctx); err != nil {
+			log.Printf("Error shutting down tracer: %v", err)
+		}
+	}()
 
 	queueConn, err := queue.ConnectRabbitMQ("guest", "guest", "rabbitmq:5672", "")
 	if err != nil {

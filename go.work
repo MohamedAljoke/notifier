@@ -4,4 +4,6 @@ use ./services/subscription
 
 use ./services/manager
 
+use ./services/dispatcher
+
 use ./shared
